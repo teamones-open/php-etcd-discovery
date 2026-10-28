@@ -71,10 +71,14 @@ namespace {
     $key = 'php_etcd_client_pid';
     $path = $cache->getPath($key);
     $cacheProperty = new \ReflectionProperty(\teamones\process\EtcdGoServer::class, 'cacheInstance');
-    $cacheProperty->setAccessible(true);
+    if (PHP_VERSION_ID < 80100) {
+        $cacheProperty->setAccessible(true);
+    }
     $cacheProperty->setValue(null, $cache);
     $cachedPid = new \ReflectionMethod(\teamones\process\EtcdGoServer::class, 'cachedPid');
-    $cachedPid->setAccessible(true);
+    if (PHP_VERSION_ID < 80100) {
+        $cachedPid->setAccessible(true);
+    }
     $strictHandler = static function ($severity, $message, $file, $line) {
         throw new \ErrorException($message, 0, $severity, $file, $line);
     };
