@@ -3,6 +3,10 @@
 namespace teamones\driver;
 
 use teamones\breaker\Breaker;
+use teamones\breaker\AdaptiveCircuit;
+use teamones\breaker\GoogleSreCircuit;
+use teamones\breaker\InstanceAdmissionAdapter;
+use teamones\breaker\DownstreamUnavailable;
 use teamones\etcd\Discovery;
 use Yurun\Util\HttpRequest;
 use Yurun\Util\YurunHttp\Http\Response;
@@ -22,6 +26,14 @@ class Curl extends \teamones\http\Client
     protected const MAX_CONNECT_TIMEOUT = 60000;
     protected const ERROR_TEXT_LIMIT = 256;
 
+    private ?string $discoveredName = null;
+
+    public function setHost($host)
+    {
+        $this->discoveredName = null;
+        return parent::setHost($host);
+    }
+
     /**
      * Set the host returned by service discovery.
      *
@@ -30,6 +42,15 @@ class Curl extends \teamones\http\Client
      */
     public function setServerHost($serverName = '')
     {
+        if ((config('etcd', [])['discovery']['circuit_breaker']['mode'] ?? null) === 'adaptive') {
+            $this->_host = '';
+            $this->discoveredName = (string)$serverName;
+            return $this; // Resolve at send time, even when callers reuse this Curl instance.
+        }
+        if ($this->adaptiveEnabled()) {
+            $this->_host = '';
+            $this->discoveredName = null;
+        }
         $resData = Discovery::instance()->getServerConfigByName($serverName);
         if (!empty($resData) && !empty($resData['server_host'])) {
             $this->_host = (string)$resData['server_host'];
@@ -60,14 +81,15 @@ class Curl extends \teamones\http\Client
     /**
      * 执行熔断检查、网络请求和响应解析。
      *
-     * 只有传输失败、408、429 和 5xx 计入熔断失败；其他 HTTP 响应已经
-     * 证明服务可达，JSON 格式或业务 code 异常也不触发熔断。
+     * 旧模式统计传输失败、408、429、5xx；adaptive 按服务统计传输失败、
+     * 5xx 和显式配置的系统码，不把普通业务拒绝当作故障。
      *
      * @return mixed
      */
     protected function executeRequest()
     {
-        $url = $this->generateUrl();
+        $useAdaptive = $this->adaptiveEnabled();
+        $url = $useAdaptive ? null : $this->generateUrl();
         $this->_method = strtoupper((string)$this->_method);
         if (!in_array($this->_method, ['GET', 'POST'], true)) {
             throw new \RuntimeException('Unsupported HTTP method: ' . $this->_method, -4000000);
@@ -75,17 +97,28 @@ class Curl extends \teamones\http\Client
 
         [$requestTimeout, $connectTimeout] = $this->requestTimeouts();
 
-        // 按 generateUrl() 生成的 host + route URL 与 HTTP Method 隔离熔断状态。
+        $adaptive = $useAdaptive ? $this->selectInstance($requestTimeout) : null;
+        $url = $useAdaptive ? $this->generateUrl() : $url;
+        $unavailable = $useAdaptive ? DownstreamUnavailable::class : \RuntimeException::class;
         $serviceKey = md5($url . "_" . $this->_method);
-        if (!Breaker::isAvailable($serviceKey)) {
+        if (!$adaptive && !Breaker::isAvailable($serviceKey)) {
             throw new \RuntimeException('Circuit is not available!', -500500);
         }
+        $record = static function (?bool $ok) use ($adaptive, $serviceKey): void {
+            if ($adaptive) {
+                $adaptive->record($ok);
+            } elseif ($ok !== false) {
+                Breaker::success($serviceKey);
+            } else {
+                Breaker::failure($serviceKey);
+            }
+        };
 
         $response = $this->sendHttpRequest($url, $requestTimeout, $connectTimeout);
 
         if (!$response instanceof Response) {
-            Breaker::failure($serviceKey);
-            throw new \RuntimeException(sprintf(
+            $record(false);
+            throw new $unavailable(sprintf(
                 'HTTP transport failed: method=%s, host=%s, path=%s, error=invalid response type',
                 $this->_method,
                 $this->_host,
@@ -97,23 +130,34 @@ class Curl extends \teamones\http\Client
         $transportErrno = method_exists($response, 'getErrno') ? (int)$response->getErrno() : 0;
         // 响应头可能已是 2xx，但读取 Body 仍可能超时，因此正数 transport errno 优先于状态码。
         if ($httpCode <= 0 || $transportErrno > 0) {
-            Breaker::failure($serviceKey);
-            throw new \RuntimeException($this->formatHttpError($url, $response), -4000000);
+            $record(false);
+            throw new $unavailable($this->formatHttpError($url, $response), -4000000);
         }
 
         if (!$this->isSuccessfulStatus($httpCode)) {
-            if ($this->shouldTripBreaker($httpCode)) {
-                Breaker::failure($serviceKey);
-            } else {
-                // A non-retryable response still proves that the service is reachable.
-                Breaker::success($serviceKey);
+            if ($adaptive ? $httpCode >= 500 : $this->shouldTripBreaker($httpCode)) {
+                $record(false);
+                throw new $unavailable($this->formatHttpError($url, $response), -4000000);
             }
-
+            $record(null); // A handled rejection is not proof of recovery.
             throw new \RuntimeException($this->formatHttpError($url, $response), -4000000);
         }
 
-        Breaker::success($serviceKey);
-        return $this->parseResponse($url, $response);
+        if (!$adaptive) {
+            Breaker::success($serviceKey);
+            return $this->parseResponse($url, $response);
+        }
+        try {
+            $result = $this->parseResponse($url, $response);
+        } catch (DownstreamUnavailable $e) {
+            $record(false);
+            throw $e;
+        } catch (\RuntimeException $e) {
+            $record(null);
+            throw $e;
+        }
+        $record(true);
+        return $result;
     }
 
     /**
@@ -212,11 +256,44 @@ class Curl extends \teamones\http\Client
             || ($httpCode >= 500 && $httpCode < 600);
     }
 
+    private function adaptiveEnabled(): bool
+    {
+        return $this->discoveredName !== null;
+    }
+
+    private function selectInstance(int $timeoutMs): InstanceAdmissionAdapter
+    {
+        $this->_host = '';
+        $adapter = match (config('etcd', [])['discovery']['circuit_breaker']['adapter'] ?? 'half_open') {
+            'half_open' => AdaptiveCircuit::class,
+            'google_sre' => GoogleSreCircuit::class,
+            default => throw new \InvalidArgumentException('Unknown instance circuit breaker adapter'),
+        };
+        $data = Discovery::instance()->getServerConfigByName($this->discoveredName);
+        $hosts = $data['server_hosts'] ?? [];
+        if (!is_array($hosts) || !$hosts) {
+            throw new DownstreamUnavailable('No registered instance addresses for ' . $this->discoveredName, -4000000);
+        }
+        shuffle($hosts); // Give recovered endpoints a chance even if other endpoints are healthy.
+        $seen = [];
+        foreach ($hosts as $addr) {
+            if (!is_string($addr) || !preg_match('/^([0-9.]+):([1-9][0-9]{0,4})$/D', $addr, $m)
+                || !filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || (int)$m[2] > 65535) { continue; }
+            if (isset($seen[$addr])) { continue; }
+            $seen[$addr] = true;
+            $circuit = $adapter::admit($this->discoveredName, $addr, $timeoutMs);
+            if ($circuit !== null) {
+                $this->_host = 'http://' . $addr;
+                return $circuit;
+            }
+        }
+        throw new DownstreamUnavailable($seen ? 'All instance circuits refused admission' : 'No valid instance addresses', $seen ? -500500 : -4000000);
+    }
+
     /**
      * 解析已证明 HTTP 可达的 2xx 响应。
      *
-     * 空响应按空数组处理；非法 JSON 和非零业务 code 向上抛出，但不改变
-     * 前面已记录的“服务可达”熔断结果。
+     * 空响应按空数组处理；只有明确配置的系统码产生 DownstreamUnavailable。
      *
      * @param string $url
      * @param Response $response
@@ -242,6 +319,14 @@ class Curl extends \teamones\http\Client
         }
 
         if (is_array($body) && array_key_exists('code', $body) && (int)$body['code'] !== 0) {
+            if ($this->adaptiveEnabled() && (is_int($body['code']) || is_string($body['code']))) {
+                $codes = config('etcd', [])['discovery']['circuit_breaker']['unavailable_codes'] ?? [];
+                foreach (is_array($codes) ? $codes : [] as $code) {
+                    if ((is_int($code) || is_string($code)) && (string)$code === (string)$body['code']) {
+                        throw new DownstreamUnavailable('Downstream reported unavailable', (int)$body['code']);
+                    }
+                }
+            }
             throw new \RuntimeException(
                 (string)($body['msg'] ?? 'Remote service returned an error'),
                 (int)$body['code']

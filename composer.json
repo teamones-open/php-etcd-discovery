@@ -1,5 +1,6 @@
 {
     "name": "teamones/etcd-discovery",
+    "version": "3.0.3",
     "description": "Teamones框架Etcd服务注册和发现组件",
     "type": "library",
     "license": "MIT",
@@ -18,6 +19,9 @@
         "teamones/json-rpc": ">=0.0.1",
         "ark/filecache": "^0.1.0",
         "leocarmo/circuit-breaker-php": "^3.0"
+    },
+    "suggest": {
+        "ext-apcu": "Required with apc.enable_cli=1 for the optional adaptive per-instance circuit breaker"
     },
     "autoload": {
         "psr-4": {

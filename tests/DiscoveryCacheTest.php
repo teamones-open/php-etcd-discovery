@@ -133,7 +133,9 @@ namespace {
     $discovery->refreshCache('service-b', [
         'server_name' => 'service-b',
         'server_host' => '10.0.0.2:8080',
+        'server_hosts' => ['10.1.0.7:8080', '10.1.0.8:8080'],
     ]);
+    assertSameValue(['10.1.0.7:8080', '10.1.0.8:8080'], $discovery->getServerConfigByName('service-b')['server_hosts'], 'preserve discovery instance list');
 
     $v2Keys = array_values(array_filter(array_unique(Client::$setKeys), function ($key) {
         return strpos($key, ':v2:') !== false;
@@ -158,6 +160,7 @@ namespace {
         'server_name' => 'service-b',
         'server_host' => '10.0.0.3:8080',
     ]);
+    assertSameValue([], $discovery->getServerConfigByName('service-b')['server_hosts'] ?? [], 'never merge stale candidates into a fresh snapshot');
     Client::$now = 6;
 
     assertSameValue([], $discovery->getServerConfigByName('service-a'), 'service-a must expire independently');

@@ -32,6 +32,11 @@ return [
         // 单位为毫秒；未配置时保持原有的 30000/500 默认值。
         'request_timeout' => 5000,
         'connect_timeout' => 500,
+        // Enable only after verifying discovery server_hosts and CLI APCu on this caller.
+        // Unset: keep the legacy route breaker and server_host.
+        // 'circuit_breaker' => ['mode' => 'adaptive', 'unavailable_codes' => []],
+        // Alternative: per-instance probabilistic admission instead of half-open probes.
+        // 'circuit_breaker' => ['mode' => 'adaptive', 'adapter' => 'google_sre', 'unavailable_codes' => []],
         'log' => '',
         'cache' => '',
     ],
