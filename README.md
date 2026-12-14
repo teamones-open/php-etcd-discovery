@@ -5,7 +5,21 @@
 [![imi License](https://img.shields.io/badge/license-Apache%202.0-brightgreen.svg)](https://github.com/cgpipline/strack/blob/master/LICENSE)
 
 
-PHP版本，基于Workerman的ETCD服务注册和发现
+基于 PHP / Workerman 的 etcd 服务注册与发现组件。4.x 随包提供 Rust 静态边车，无需在运行环境安装 Rust 或 Go。
+
+## 4.0.0：从 3.0.3 升级
+
+- **适用环境**：Linux x86-64，内网 etcd v3 明文 HTTP，端点写作 `etcd:2379` 或 `http://etcd:2379`。本版不支持 HTTPS、账号密码或客户端证书，不会把 HTTPS 降级为 HTTP。不要将明文连接暴露到公网。
+- **兼容性**：PHP 依赖和默认熔断模式不变。保留监管类 `teamones\process\EtcdGoServer`、程序路径 `bin/php_etcd_client`、回环 WebSocket `127.0.0.1:8083` 及 JSON 协议。类名保留是为了兼容已有启动代码，不需要再启动 Go 进程。
+- **注册**：按规范端点和完整服务键隔离租约；同键交接后旧连接不会撤掉新注册。租约丢失时只在键不存在时补写，不覆盖其他进程已接管的注册。
+- **发现**：同步失败返回 `code=-4000000`；已同步但没有实例时返回 `code=200` 和空地址。Watch 被压缩或中断时重新同步，静默失联通过进度探测发现，检测存在时间窗口。
+- **部署**：先排空并停止旧服务，在新目录或镜像中安装，确认包内程序可执行，再完整重启宿主进程；仅 reload 不会替换已运行的边车。不要用旧 Docker COPY 步骤覆盖包内程序。回滚时恢复 3.0.3 的依赖锁文件与镜像，再完整重启。
+
+在应用根目录核对安装文件（需 `sha256sum`）：
+
+```sh
+(cd vendor/teamones/etcd-discovery/bin && sha256sum -c php_etcd_client.sha256 && test -x php_etcd_client)
+```
 
 - 支持http服务
 - 支持 text 协议的 rpc 服务（测试）
@@ -16,7 +30,7 @@ PHP版本，基于Workerman的ETCD服务注册和发现
 
 ![image](./PHP_ETCD.jpg)
 
-### 3.x 可选：按实例熔断
+### 可选：按实例熔断
 
 - 在**调用方**配置 `discovery.circuit_breaker = ['mode' => 'adaptive', 'unavailable_codes' => []]`。只影响 `setServerHost()` 的 HTTP 请求。省略配置或显式 `setHost()` 保留旧 URL+方法策略；不会叠加两种熔断，也不自动重试。
 - **按 `服务名 + 实例 IPv4:port` 熔断**，状态放在本机 APCu，需要 64 位 PHP、`apc.enable_cli=1` 和同一 Workerman master fork 的 worker；独立 master / Pod 不共享。收到有效成功响应清零，累计 6 个失败（普通业务拒绝既不增加也不清零）后隔离该地址，请求发送前可改选其他实例，不重放 POST。
@@ -24,7 +38,7 @@ PHP版本，基于Workerman的ETCD服务注册和发现
 - 传输失败、HTTP 5xx、以及明确配置的 HTTP 2xx 非零系统码算失败；普通业务拒绝和收到的 4xx（含 408、429）不算下游故障，客户端自身超时仍算失败。不要按消息文字猜测。开路、无节点、下游不可用抛 `teamones\breaker\DownstreamUnavailable`，原数值异常码保留；宿主可单独映射 HTTP 503，不能把所有业务异常都映射为 503。
 - 如果页面显示 `Server internal error`，先核对真实 HTTP 状态和响应体。`500/503` 会计失败；`200 + 纯文本错误页` 会报解析错误，但不计为实例故障，也不算恢复成功。生产端应返回真实 5xx，或使用能与一般业务错误区分的非零系统码；不能凭错误文案触发容器重启。
 - 熔断只影响调用方的请求选择。本包不提供健康端点，也不触发容器重启；需要自愈时，由业务宿主提供探测端点并由部署平台配置探测与重启策略。
-- **启用前提**：3.0.3 不更新内置 Go 客户端。随包的旧客户端只提供 `server_host`，这类部署请保持默认旧模式。仅在独立的发现端已经提供 `server_hosts`，且确认各副本有独立注册 UUID、候选都是真实可达的实例 `IP:port` 时，才能开启 `adaptive`。列表为空时明确报无实例，不回退到 ClusterIP。直连实例绕过 K8s Service 的 readiness，不能用 readiness 代替注册摘除/业务入口排空；请核实 NetworkPolicy、实际监听端口、多网卡地址和鉴权。
+- **启用前提**：4.x 保留 `server_host`。仅在注册端能确定唯一可用的实例 IPv4 时写入 `instance_host`，发现端没有候选时省略 `server_hosts`。请先确认各副本有独立注册 UUID，且 `server_hosts` 提供的都是实际可达的实例 `IP:port`，再开启 `adaptive`。旧注册端或多网卡环境不能保证提供候选，建议保持默认模式。列表为空时明确报无实例，不回退到 ClusterIP。直连实例绕过 K8s Service 的 readiness，不能用 readiness 代替注册摘除/业务入口排空；请核实 NetworkPolicy、实际监听端口、多网卡地址和鉴权。
 - 本版不包含 APCu 实例名单短缓存或 HTTP 连接复用。可选实例熔断使用 APCu 存放熔断状态，与实例名单缓存无关。
 
 回归：`composer test`。在启用 CLI APCu、pcntl 且装有 Composer 依赖的 Linux PHP 8.5 中执行 `php tests/AdaptiveHttpTest.php`，用两个真实 HTTP 实例验证多 worker 熔断共享、健康地址切换、独立 master 隔离、试探失败再试及恢复吞吐；不需要业务 Redis/etcd。
@@ -47,13 +61,14 @@ PHP版本，基于Workerman的ETCD服务注册和发现
 # 安装
 
 ```
-composer require teamones/etcd-discovery
+composer require "teamones/etcd-discovery:^4.0"
 ```
 
 # 版本兼容
 
 | 版本 | PHP | Workerman | illuminate/redis | 说明 |
 | --- | --- | --- | --- | --- |
+| 4.x | >= 8.1 | ^5.1 | ^10.0 \|\| ^11.0 \|\| ^12.0 | 内置 Rust 边车，Linux x86-64 / HTTP |
 | 3.x | >= 8.1 | ^5.1 | ^10.0 \|\| ^11.0 \|\| ^12.0 | 适配 webman 2.x / PHP 8.5 |
 | 2.x | >= 7.4 | ^4.0.4 | ~8.20 | 兼容 webman 1.x，后续只做缺陷修复 |
 
@@ -101,7 +116,7 @@ return [
 ];
 ```
 
-## etcd-go 服务进程 随着 start.php 启动
+## 在 start.php 中启动 Rust 边车（保留 EtcdGoServer 类名）
 
 **在start.php 增加以下代码**
 
