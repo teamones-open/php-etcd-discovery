@@ -2,3 +2,4 @@
 /vendor/
 nohup.out
 composer.lock
+/rust/target/

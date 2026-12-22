@@ -7,6 +7,37 @@
 
 基于 PHP / Workerman 的 etcd 服务注册与发现组件。4.x 随包提供 Rust 静态边车，无需在运行环境安装 Rust 或 Go。
 
+## 4.0.1：边车源码与测试统一维护
+
+PHP 接口、WebSocket 协议和随包程序与 4.0.0 相同。Rust 工程、锁文件、探针和回归脚本只在本仓库维护；业务服务安装 Composer 包、校验程序并由 PHP Master 管理进程，不再维护 Cargo 工程。Git 归档通过 `.gitattributes` 排除源码、构建目录、测试与 CI 配置。以下维护命令均从 **Git 仓库根目录** 运行，不在 `vendor` 中运行。
+
+### 构建与验证
+
+准备 Linux x86-64、Rust、protoc、musl-tools、binutils；真实 Watch 压缩恢复测试需要独立的 etcd 可执行文件。固定依赖使用 `Cargo.lock`，不要将 `rust/target/` 提交。编译参数、路径和编译器版本可能影响摘要。
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+ETCD_BIN=/absolute/path/to/etcd cargo test --locked --manifest-path rust/Cargo.toml -- --include-ignored
+bash build/build-rust.sh
+composer install --no-plugins --no-scripts
+composer --no-plugins test
+```
+
+构建默认只生成候选文件 `rust/target/x86_64-unknown-linux-musl/release/php_etcd_client`。确需更新时，使用 `bash build/build-rust.sh --install` 一并写入程序与 SHA-256，复核差异、可执行权限、静态链接与回归结果后再提交。仅检查握手和心跳可使用 `cargo run --locked --manifest-path rust/Cargo.toml --bin probe -- ws://127.0.0.1:8083 PING`，这不代表注册成功。
+
+### 双 etcd 隔离回归
+
+准备本地 `quay.io/coreos/etcd:v3.5.17` 以及已安装本包的 Linux amd64 PHP 镜像（含 pcntl、`/app/vendor/autoload.php` 与 `/app/bin/php`）。可用 `SIDECAR_VENDOR` 指定宿主机上独立 Composer 消费项目的 vendor 绝对路径，用 `SIDECAR_PHP` 指定容器内 PHP 路径。CI 使用 `build/Dockerfile.fixture`，不依赖任何业务仓库。
+
+```bash
+bash build/check-etcd-sidecar.sh local-php-image
+bash build/check-etcd-sidecar.sh local-php-image "$PWD/rust/target/x86_64-unknown-linux-musl/release/php_etcd_client"
+```
+
+第一条检查随包程序，第二条只读挂载候选程序。夹具不拉取镜像、不发布端口，两套临时 etcd 共享隔离的回环网络，验证首次失败与空结果、跨集群续租、同键接管、撤租重注册、外部租约保护、断连、空闲回收、重启及退出。不要在业务集群直接运行 PHP 夹具。
+
+`.github/workflows/release.yml` 在 4.x 推送、合并请求和 4.* 标签上运行，检查 Git 归档与 Composer 安装并上传测试过的 ZIP，不自动修改分支或创建标签。发布时使用与 `composer.json` 一致的新版本标签，不覆盖旧标签。
+
 ## 4.0.0：从 3.0.3 升级
 
 - **适用环境**：Linux x86-64，内网 etcd v3 明文 HTTP，端点写作 `etcd:2379` 或 `http://etcd:2379`。本版不支持 HTTPS、账号密码或客户端证书，不会把 HTTPS 降级为 HTTP。不要将明文连接暴露到公网。

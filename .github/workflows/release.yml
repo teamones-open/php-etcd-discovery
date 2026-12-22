@@ -1,0 +1,73 @@
+name: Verify Rust sidecar and Composer archive
+on:
+  pull_request:
+    branches: ['4.x']
+  push:
+    branches: ['4.x']
+    tags: ['4.*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ETCD_IMAGE: quay.io/coreos/etcd:v3.5.17
+      SIDECAR_PHP: /usr/local/bin/php
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: curl, mbstring, redis, pcntl
+          tools: composer:v2
+          coverage: none
+      - name: Prepare the isolated etcd fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          docker pull "$ETCD_IMAGE"
+          id=$(docker create "$ETCD_IMAGE" /usr/local/bin/etcd)
+          docker cp "$id:/usr/local/bin/etcd" "$RUNNER_TEMP/etcd"
+          docker rm "$id"
+      - name: Test watch recovery and build a static candidate
+        run: |
+          ETCD_BIN="$RUNNER_TEMP/etcd" cargo test --locked --manifest-path rust/Cargo.toml -- --include-ignored
+          bash build/build-rust.sh
+      - name: Verify the tagged payload and prepare an independent consumer
+        run: |
+          set -euo pipefail
+          (cd bin && test -x php_etcd_client && sha256sum -c php_etcd_client.sha256)
+          git archive --format=zip --prefix=package/ -o "$RUNNER_TEMP/package.zip" HEAD
+          unzip -q "$RUNNER_TEMP/package.zip" -d "$RUNNER_TEMP"
+          for path in rust build tests .github; do test ! -e "$RUNNER_TEMP/package/$path"; done
+          cmp bin/php_etcd_client "$RUNNER_TEMP/package/bin/php_etcd_client"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            test "$(php -r 'echo json_decode(file_get_contents("composer.json"))->version;')" = "$GITHUB_REF_NAME"
+          fi
+          mkdir "$RUNNER_TEMP/fixture"
+          cat > "$RUNNER_TEMP/fixture/composer.json" <<'JSON'
+          {
+            "repositories": [{"type":"path","url":"../package","options":{"symlink":false}}],
+            "require": {"teamones/etcd-discovery":"^4.0"}
+          }
+          JSON
+          composer --working-dir="$RUNNER_TEMP/fixture" install --no-interaction --no-plugins --no-scripts --prefer-dist
+          cmp bin/php_etcd_client "$RUNNER_TEMP/fixture/vendor/teamones/etcd-discovery/bin/php_etcd_client"
+          ln -s "$RUNNER_TEMP/fixture/vendor" vendor
+          composer --no-plugins test
+          cp build/Dockerfile.fixture "$RUNNER_TEMP/fixture/Dockerfile"
+          docker build -t sidecar-fixture:local "$RUNNER_TEMP/fixture"
+      - name: Test both the distribution and fresh build against two etcd servers
+        run: |
+          bash build/check-etcd-sidecar.sh sidecar-fixture:local
+          bash build/check-etcd-sidecar.sh sidecar-fixture:local "$PWD/rust/target/x86_64-unknown-linux-musl/release/php_etcd_client"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-composer-archive
+          path: ${{ runner.temp }}/package.zip
+          if-no-files-found: error
