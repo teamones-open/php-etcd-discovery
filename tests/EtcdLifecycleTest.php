@@ -109,6 +109,11 @@ namespace teamones\process {
 }
 
 namespace Workerman {
+    class Worker
+    {
+        public $onWorkerStop;
+    }
+
     class Timer
     {
         public static $nextId = 1;
@@ -526,6 +531,27 @@ namespace {
     );
     assertLifecycleSame(null, $fatalEtcd->reconnectTimer(), 'critical timer failure must not recurse reconnect');
     $fatalEtcd->onWorkerStop();
+
+    // Model Workerman re-entering stopAll while the last connection closes.
+    $worker = new \Workerman\Worker();
+    $owner = new TestEtcd();
+    $owner->onWorkerStart();
+    $last = $owner->connection();
+    $last->handshake();
+    $worker->onWorkerStop = [$owner, 'onWorkerStop'];
+    $last->onClose = static function () use ($worker) {
+        if ($worker->onWorkerStop !== null) {
+            ($worker->onWorkerStop)($worker);
+        }
+    };
+    ($worker->onWorkerStop)($worker);
+    assertLifecycleSame(1, $last->cancelReconnectCount, 'stop must not re-enter during close');
+    assertLifecycleSame(null, $worker->onWorkerStop, 'stop must detach its own callback');
+    assertLifecycleSame(null, $owner->connection(), 'stop must release the last connection');
+
+    $worker->onWorkerStop = [$owner, 'onWorkerStop'];
+    (new TestEtcd())->onWorkerStop($worker);
+    assertLifecycleSame([$owner, 'onWorkerStop'], $worker->onWorkerStop, 'preserve another instance binding');
 
     echo "EtcdLifecycleTest OK\n";
 }

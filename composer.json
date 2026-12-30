@@ -1,6 +1,6 @@
 {
     "name": "teamones/etcd-discovery",
-    "version": "4.0.1",
+    "version": "4.0.2",
     "description": "Teamones 服务注册与发现组件，内置 Rust etcd 边车（Linux x86-64，HTTP）",
     "type": "library",
     "license": "MIT",

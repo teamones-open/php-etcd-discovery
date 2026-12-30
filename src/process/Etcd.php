@@ -765,6 +765,13 @@ class Etcd
      */
     public function onWorkerStop()
     {
+        // Workerman 5 may re-enter stopAll from the last connection's destructor
+        // before Worker::stop marks itself stopped. Detach only our own binding.
+        // Keep the zero-argument signature compatible with existing subclasses.
+        $worker = func_get_args()[0] ?? null;
+        if ($worker instanceof \Workerman\Worker && $worker->onWorkerStop === [$this, 'onWorkerStop']) {
+            $worker->onWorkerStop = null;
+        }
         $this->stopping = true;
         $this->stopConnectionTimers();
         $this->clearTimer($this->goClientTimerId);
